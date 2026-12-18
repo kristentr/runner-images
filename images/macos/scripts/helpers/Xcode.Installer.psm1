@@ -98,7 +98,7 @@ function Approve-XcodeLicense {
     Write-Host "Approving Xcode license for '$XcodeRootPath'..."
     $xcodeBuildPath = Get-XcodeToolPath -XcodeRootPath $XcodeRootPath -ToolName "xcodebuild"
 
-    if ($os.IsVentura -or $os.IsSonoma) {
+    if ($os.IsSonoma) {
         Invoke-ValidateCommand -Command "sudo $xcodeBuildPath -license accept" -Timeout 15
     } else {
         Invoke-ValidateCommand -Command "sudo $xcodeBuildPath -license accept"
@@ -114,7 +114,7 @@ function Install-XcodeAdditionalComponents {
     Write-Host "Installing additional MetalToolchain component for Xcode $Version..."
     $xcodeRootPath = Get-XcodeRootPath -Version $Version
     $xcodeBuildPath = Get-XcodeToolPath -XcodeRootPath $xcodeRootPath -ToolName "xcodebuild"
-    Invoke-ValidateCommand "$xcodeBuildPath -downloadComponent MetalToolchain" | Out-Null
+    Invoke-ValidateCommand -Command "$xcodeBuildPath -downloadComponent MetalToolchain" -RetryCount 3 | Out-Null
 }
 
 function Invoke-XcodeRunFirstLaunch {
@@ -142,6 +142,15 @@ function Install-XcodeAdditionalSimulatorRuntimes {
     $xcodebuildPath = Get-XcodeToolPath -Version $Version -ToolName 'xcodebuild'
     $validRuntimes = @("iOS", "watchOS", "tvOS")
 
+    # Xcode 27.1+ cannot resolve universal runtimes; let Xcode select the variant.
+    $archSuffix = ""
+    if ($Version -match '^\d+\.\d+') {
+        $xcodeVersion = [version]$matches[0]
+        if ($xcodeVersion -ge [version]"26.0" -and $xcodeVersion -lt [version]"27.1") {
+            $archSuffix = "-architectureVariant universal"
+        }
+    }
+
     # visionOS is only available on arm64
     if ($Arch -eq "arm64") {
         $validRuntimes += "visionOS"
@@ -150,7 +159,7 @@ function Install-XcodeAdditionalSimulatorRuntimes {
     # Install all runtimes / skip runtimes
     if ($Runtimes -eq "default") {
         Write-Host "Installing all runtimes for Xcode $Version ..."
-        Invoke-ValidateCommand "$xcodebuildPath -downloadAllPlatforms" | Out-Null
+        Invoke-ValidateCommand -Command "$xcodebuildPath -downloadAllPlatforms $archSuffix" -RetryCount 3 | Out-Null
         return
     } elseif ($Runtimes -eq "none") {
         Write-Host "Skipping runtimes installation for Xcode $Version ..."
@@ -197,20 +206,92 @@ function Install-XcodeAdditionalSimulatorRuntimes {
                 }
                 "default" {
                     Write-Host "Installing default $platform runtime for Xcode $Version ..."
-                    Invoke-ValidateCommand "$xcodebuildPath -downloadPlatform $platform" | Out-Null
+                    Invoke-ValidateCommand -Command "$xcodebuildPath -downloadPlatform $platform $archSuffix" -RetryCount 3 | Out-Null
                     continue
                 }
                 default {
                     # Version might be a semver or a build number
                     if (($platformVersion -match "^\d{1,2}\.\d(\.\d)?$") -or ($platformVersion -match "^[a-zA-Z0-9]{6,8}$")) {
                         Write-Host "Installing $platform $platformVersion runtime for Xcode $Version ..."
-                        Invoke-ValidateCommand "$xcodebuildPath -downloadPlatform $platform -buildVersion $platformVersion" | Out-Null
+                        Invoke-ValidateCommand -Command "$xcodebuildPath -downloadPlatform $platform -buildVersion $platformVersion $archSuffix" -RetryCount 3 | Out-Null
                         continue
                     }
-                    throw "$platformVersion is not a valid value for $platform version. Valid values are 'latest' or 'skip' or a semver from 0.0 to 99.9.(9)."
+                    throw "$platformVersion is not a valid value for $platform version. Valid values are 'default', or 'skip', or a semver from 0.0 to 99.9.(9), or a build number."
                 }
             }
         }
+    }
+}
+
+function Repair-XcodeSimulatorRuntimes {
+    # Some downloaded runtimes can't be mounted as a cryptex after a reboot, so they fall back to a disk-image mount.
+    # simdiskimaged later remounts them as a cryptex, which shuts down running simulators (Apple 191574717).
+    # Re-register them as plain disk images from their own DMG, so they are never remounted.
+    # https://github.com/actions/runner-images/issues/15334
+    [array]$builds = Get-XcodeSimulatorRuntimesOnDiskImageFallback | Select-Object -ExpandProperty build -Unique
+    if (-not $builds) {
+        return
+    }
+
+    $dmgDirectory = "$env:HOME/Library/Caches/XcodeInstall"
+    New-Item -Path $dmgDirectory -ItemType Directory -Force | Out-Null
+    foreach ($build in $builds) {
+        Write-Host "Registering simulator runtime $build as a disk image..."
+        [array]$registrations = Get-XcodeSimulatorRuntimes | Where-Object { $_.build -eq $build }
+        $dmgPath = Invoke-ValidateCommand "sudo find '$($registrations[0].path)' -name '*.dmg' -size +100M" | Select-Object -First 1
+        if (-not $dmgPath) {
+            throw "Simulator runtime $build has no DMG in '$($registrations[0].path)'"
+        }
+
+        # Deleting the runtime also deletes its MobileAsset, so keep a copy of the DMG (an instant APFS clone)
+        $dmgCopyPath = "$dmgDirectory/$build.dmg"
+        Invoke-ValidateCommand "sudo cp -c '$dmgPath' '$dmgCopyPath'"
+        Invoke-ValidateCommand "sudo chown $env:USER '$dmgCopyPath'"
+
+        # simdiskimaged registers the MobileAsset again until its DMG is gone, and adding our copy fails as a duplicate
+        # while a registration is left, so keep deleting until neither is left. A delete can be deferred, or remove the
+        # registration but keep the MobileAsset (code 30). Apple's advice for the latter is to re-register it with
+        # 'scan-and-mount' and delete it again; first give the background purge 30 seconds.
+        $retries = 30
+        $assetWaits = 0
+        while ($true) {
+            [array]$registrations = Get-XcodeSimulatorRuntimes | Where-Object { $_.build -eq $build }
+            sudo test -e $dmgPath
+            $assetLeft = $LASTEXITCODE -eq 0
+            if (-not $registrations -and -not $assetLeft) {
+                break
+            }
+            if ($retries-- -eq 0) {
+                throw "Simulator runtime $build is still registered ($($registrations.identifier -join ', ')) or its MobileAsset is left ($assetLeft)"
+            }
+            if ($registrations) {
+                $registrations | ForEach-Object { xcrun simctl runtime delete $_.identifier }
+            } elseif (++$assetWaits % 3 -eq 0) {
+                xcrun simctl runtime scan-and-mount
+            }
+            Start-Sleep -Seconds 10
+        }
+
+        Invoke-ValidateCommand "xcrun simctl runtime add '$dmgCopyPath'"
+        Remove-Item -Path $dmgCopyPath -Force
+    }
+
+    # Like a VM boot, the restart makes simdiskimaged re-read the registrations and mount the runtimes again
+    Invoke-ValidateCommand "sudo launchctl kickstart -k system/com.apple.CoreSimulator.simdiskimaged"
+    $retries = 12
+    do {
+        Start-Sleep -Seconds 10
+        $runtimes = Get-XcodeSimulatorRuntimes
+        [array]$unfixedBuilds = $builds | Where-Object {
+            $build = $_
+            [array]$registrations = $runtimes | Where-Object { $_.build -eq $build }
+            $registrations.Count -ne 1 -or $registrations[0].kind -ne "Disk Image" -or $registrations[0].state -ne "Ready"
+        }
+    } while ($unfixedBuilds -and $retries-- -gt 0)
+
+    if ($unfixedBuilds) {
+        $registrations = $runtimes | Where-Object { $_.build -in $unfixedBuilds } | ForEach-Object { "$($_.build) $($_.identifier) $($_.kind) $($_.state) $($_.mountPath)" }
+        throw "Simulator runtimes $($unfixedBuilds -join ', ') are not registered once as a ready disk image: $($registrations -join '; ')"
     }
 }
 
@@ -287,15 +368,26 @@ function Invoke-ValidateCommand {
     param (
         [Parameter(Mandatory)]
         [string] $Command,
-        [Uint] $Timeout = 0
+        [Uint] $Timeout = 0,
+        [Uint] $RetryCount = 0
     )
 
     if ($Timeout -eq 0) {
-        $output = Invoke-Expression -Command $Command
-        if ($LASTEXITCODE -ne 0) {
-            throw "Command '$Command' has finished with exit code $LASTEXITCODE"
+        $interval = 30
+        for ($retries = $RetryCount; $retries -ge 0; $retries--) {
+            $output = Invoke-Expression -Command $Command
+            $exitCode = $LASTEXITCODE
+            if ($exitCode -eq 0) {
+                return $output
+            }
+
+            if ($retries -gt 0) {
+                Write-Warning "Command '$Command' has finished with exit code $exitCode"
+                Write-Warning "Waiting $interval seconds before retrying (retries left: $retries)..."
+                Start-Sleep -Seconds $interval
+            }
         }
-        return $output
+        throw "Command '$Command' has finished with exit code $exitCode"
     } else {
         $job = $command | Start-Job -ScriptBlock {
             $output = Invoke-Expression -Command $input
@@ -320,19 +412,10 @@ function Invoke-ValidateCommand {
 function Update-DyldCache {
     param (
         [Parameter(Mandatory)]
-        [array] $XcodeVersions
+        [string] $Version
     )
 
-    # Find the latest stable Xcode version (excluding beta and RC versions)
-    $latestStableXcode = $XcodeVersions | Where-Object { 
-        -not ($_.link.Contains("beta") -or $_.link.Contains("Release_Candidate") -or $_.link.Contains("_RC"))
-    } | Sort-Object { [version]($_.version -split '\+')[0] } -Descending | Select-Object -First 1
-
-    if ($latestStableXcode) {
-        Write-Host "Updating dyld shared cache for Xcode $($latestStableXcode.link)..."
-        Switch-Xcode -Version $latestStableXcode.link
-        Invoke-ValidateCommand "xcrun simctl runtime dyld_shared_cache update --all"
-    } else {
-        Write-Host "No stable Xcode version found for dyld cache update."
-    }
+    Write-Host "Updating dyld shared cache for Xcode $Version ..."
+    Switch-Xcode -Version $Version
+    Invoke-ValidateCommand "xcrun simctl runtime dyld_shared_cache update --all"
 }
