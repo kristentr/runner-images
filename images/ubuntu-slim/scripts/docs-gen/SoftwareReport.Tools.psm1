@@ -78,7 +78,7 @@ function Get-YqVersion {
     return $yqVersion.TrimStart("v").Trim()
 }
 
-function Get-DockerComposeV2Version {
+function Get-DockerComposeVersion {
     $composeVersion = docker compose version | Get-StringPart -Part 3 | Get-StringPart -Part 0 -Delimiter "v"
     return $composeVersion
 }
@@ -86,6 +86,12 @@ function Get-DockerComposeV2Version {
 function Get-DockerClientVersion {
     $dockerClientVersion = sudo docker version --format '{{.Client.Version}}'
     return $dockerClientVersion
+}
+
+function Get-DockerServerVersion {
+    # The daemon is not running while the report is generated, so read the version from the binary
+    $dockerServerVersion = dockerd --version | Get-StringPart -Part 2 | Get-StringPart -Part 0 -Delimiter ","
+    return $dockerServerVersion
 }
 
 function Get-DockerBuildxVersion {

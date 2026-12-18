@@ -55,7 +55,7 @@ function Get-DockerVersion {
     return $dockerVersion
 }
 
-function Get-DockerComposeVersionV2 {
+function Get-DockerComposeVersion {
     $dockerComposeVersion = docker compose version --short
     return $dockerComposeVersion
 }
@@ -252,8 +252,13 @@ function Get-StackVersion {
     return $stackVersion
 }
 
+function Get-ServiceFabricRuntimeVersion {
+    $serviceFabricRuntimeVersion = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Service Fabric\' -Name FabricVersion
+    return $serviceFabricRuntimeVersion
+}
+
 function Get-ServiceFabricSDKVersion {
-    $serviceFabricSDKVersion = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Service Fabric\' -Name FabricVersion
+    $serviceFabricSDKVersion = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Service Fabric SDK\' -Name FabricSDKVersion
     return $serviceFabricSDKVersion
 }
 
@@ -311,6 +316,23 @@ function Get-MongoshVersion {
 
 function Get-WSL2Version {
     return $((Get-AppxPackage -Name "MicrosoftCorporationII.WindowsSubsystemForLinux").version)
+}
+
+function Get-WSLPackageVersion {
+    $previousEncoding = $env:WSL_UTF8
+    try {
+        $env:WSL_UTF8 = "1"
+        $output = wsl.exe --version | Out-String
+        if ($LASTEXITCODE -ne 0) {
+            throw "Unable to read WSL package version: $output"
+        }
+        if ($output -notmatch "WSL version:\s+(?<version>\d+\.\d+\.\d+(?:\.\d+)?)") {
+            throw "Unable to parse WSL package version: $output"
+        }
+        return $Matches.version
+    } finally {
+        $env:WSL_UTF8 = $previousEncoding
+    }
 }
 
 function Get-NinjaVersion {
